@@ -16,7 +16,7 @@ import { ContainerError } from '../spec-common/errors';
 import { Log, LogDimensions, LogLevel, makeLog, mapLogLevel } from '../spec-utils/log';
 import { probeRemoteEnv, runLifecycleHooks, runRemoteCommand, UserEnvProbe, setupInContainer } from '../spec-common/injectHeadless';
 import { extendImage } from './containerFeatures';
-import { dockerCLI, DockerCLIParameters, dockerPtyCLI, inspectContainer } from '../spec-shutdown/dockerUtils';
+import { dockerCLI, DockerCLIParameters, dockerPtyCLI, inspectContainer, listContainers, removeContainer, dockerComposeCLI as dockerComposeCLICommand } from '../spec-shutdown/dockerUtils';
 import { buildAndExtendDockerCompose, dockerComposeCLIConfig, getDefaultImageName, getProjectName, readDockerComposeConfig, readVersionPrefix } from './dockerCompose';
 import { DevContainerFromDockerComposeConfig, DevContainerFromDockerfileConfig, getDockerComposeFilePaths } from '../spec-configuration/configuration';
 import { workspaceFromPath } from '../spec-utils/workspaces';
@@ -51,6 +51,14 @@ import { parseCrossOriginAuthHosts } from '../spec-configuration/httpOCIRegistry
 const defaultDefaultUserEnvProbe: UserEnvProbe = 'loginInteractiveShell';
 
 const mountRegex = /^type=(bind|volume),source=([^,]+),target=([^,]+)(?:,external=(true|false))?$/;
+
+function getDockerComposeCLI(cliHost: CLIHost, output: Log, options: { dockerPath?: string; dockerComposePath?: string }) {
+	return dockerComposeCLIConfig({
+		exec: cliHost.exec,
+		env: cliHost.env,
+		output,
+	}, options.dockerPath || 'docker', options.dockerComposePath || 'docker-compose');
+}
 
 (async () => {
 
@@ -113,6 +121,8 @@ const mountRegex = /^type=(bind|volume),source=([^,]+),target=([^,]+)(?:,externa
 		y.command('metadata <templateId>', 'Fetch a published Template\'s metadata', templateMetadataOptions, templateMetadataHandler);
 		y.command('generate-docs', 'Generate documentation', templatesGenerateDocsOptions, templatesGenerateDocsHandler);
 	});
+	y.command('stop', 'Stop dev containers', stopOptions, stopHandler);
+	y.command('down', 'Stop and remove dev containers', downOptions, downHandler);
 	y.command(restArgs ? ['exec', '*'] : ['exec <cmd> [args..]'], 'Execute a command on a running dev container', execOptions, execHandler);
 	y.epilog(`devcontainer@${version} ${packageFolder}`);
 	y.parse(restArgs ? argv.slice(1) : argv);
@@ -1289,6 +1299,170 @@ async function outdated({
 				text = JSON.stringify(outdated, undefined, process.stdout.isTTY ? '  ' : undefined);
 			}
 			process.stdout.write(text + '\n', err => err ? reject(err) : resolve());
+		});
+	} catch (err) {
+		if (output) {
+			output.write(err && (err.stack || err.message) || String(err));
+		} else {
+			console.error(err);
+		}
+		await dispose();
+		process.exit(1);
+	}
+	await dispose();
+	process.exit(0);
+}
+
+function stopOptions(y: Argv) {
+	return y.options({
+		'docker-path': { type: 'string', description: 'Docker CLI path.' },
+		'docker-compose-path': { type: 'string', description: 'Docker Compose CLI path.' },
+		'workspace-folder': { type: 'string', description: 'Workspace folder path. The devcontainer.json will be looked up relative to this path.' },
+		'config': { type: 'string', description: 'devcontainer.json path. The default is to use .devcontainer/devcontainer.json or, if that does not exist, .devcontainer.json in the workspace folder.' },
+		'log-level': { choices: ['info' as 'info', 'debug' as 'debug', 'trace' as 'trace'], default: 'info' as 'info', description: 'Log level.' },
+		'log-format': { choices: ['text' as 'text', 'json' as 'json'], default: 'text' as 'text', description: 'Log format.' },
+		'id-label': { type: 'string', description: 'Label(s) of the format name=value to use for filtering dev containers. If no labels are provided, all dev containers will be stopped.' },
+		'all': { type: 'boolean', default: false, description: 'Stop all running dev containers.' },
+	})
+		.check(argv => {
+			if (!argv['all'] && !argv['workspace-folder'] && !argv['id-label']) {
+				throw new Error('Either --all, --workspace-folder, or --id-label must be specified');
+			}
+			return true;
+		});
+}
+
+type StopArgs = UnpackArgv<ReturnType<typeof stopOptions>>;
+
+function stopHandler(args: StopArgs) {
+	runAsyncHandler(stop.bind(null, args));
+}
+
+async function stop({
+	'docker-path': dockerPath,
+	'docker-compose-path': dockerComposePath,
+	'workspace-folder': workspaceFolderArg,
+	'config': config,
+	'log-level': logLevel,
+	'log-format': logFormat,
+	'id-label': idLabel,
+	'all': all,
+}: StopArgs) {
+	const disposables: (() => Promise<unknown> | undefined)[] = [];
+	const dispose = async () => {
+		await Promise.all(disposables.map(d => d()));
+	};
+	let output: Log | undefined;
+	try {
+		const workspaceFolder = workspaceFolderArg ? path.resolve(process.cwd(), workspaceFolderArg) : process.cwd();
+		const cliHost = await getCLIHost(workspaceFolder, loadNativeModule, logFormat === 'text');
+		const sessionStart = new Date();
+		const pkg = getPackageConfig();
+		output = createLog({
+			logLevel: mapLogLevel(logLevel),
+			logFormat,
+			log: text => process.stderr.write(text),
+			terminalDimensions: undefined,
+		}, pkg, sessionStart, disposables);
+
+		const params: DockerCLIParameters = {
+			cliHost,
+			dockerCLI: dockerPath || 'docker',
+			dockerComposeCLI: getDockerComposeCLI(cliHost, output, { dockerPath, dockerComposePath }),
+			env: cliHost.env,
+			output,
+			platformInfo: {
+				os: mapNodeOSToGOOS(cliHost.platform),
+				arch: mapNodeArchitectureToGOARCH(cliHost.arch || process.arch),
+			}
+		};
+
+		const result = await stopContainers(params, { all, workspaceFolder: workspaceFolderArg, configFile: config, idLabel });
+		await new Promise<void>((resolve, reject) => {
+			process.stdout.write(JSON.stringify(result) + '\n', err => err ? reject(err) : resolve());
+		});
+	} catch (err) {
+		if (output) {
+			output.write(err && (err.stack || err.message) || String(err));
+		} else {
+			console.error(err);
+		}
+		await dispose();
+		process.exit(1);
+	}
+	await dispose();
+	process.exit(0);
+}
+
+function downOptions(y: Argv) {
+	return y.options({
+		'docker-path': { type: 'string', description: 'Docker CLI path.' },
+		'docker-compose-path': { type: 'string', description: 'Docker Compose CLI path.' },
+		'workspace-folder': { type: 'string', description: 'Workspace folder path. The devcontainer.json will be looked up relative to this path.' },
+		'config': { type: 'string', description: 'devcontainer.json path. The default is to use .devcontainer/devcontainer.json or, if that does not exist, .devcontainer.json in the workspace folder.' },
+		'log-level': { choices: ['info' as 'info', 'debug' as 'debug', 'trace' as 'trace'], default: 'info' as 'info', description: 'Log level.' },
+		'log-format': { choices: ['text' as 'text', 'json' as 'json'], default: 'text' as 'text', description: 'Log format.' },
+		'id-label': { type: 'string', description: 'Label(s) of the format name=value to use for filtering dev containers. If no labels are provided, all dev containers will be removed.' },
+		'all': { type: 'boolean', default: false, description: 'Remove all dev containers.' },
+		'remove-volumes': { type: 'boolean', default: false, description: 'Also remove associated volumes.' },
+	})
+		.check(argv => {
+			if (!argv['all'] && !argv['workspace-folder'] && !argv['id-label']) {
+				throw new Error('Either --all, --workspace-folder, or --id-label must be specified');
+			}
+			return true;
+		});
+}
+
+type DownArgs = UnpackArgv<ReturnType<typeof downOptions>>;
+
+function downHandler(args: DownArgs) {
+	runAsyncHandler(down.bind(null, args));
+}
+
+async function down({
+	'docker-path': dockerPath,
+	'docker-compose-path': dockerComposePath,
+	'workspace-folder': workspaceFolderArg,
+	'config': config,
+	'log-level': logLevel,
+	'log-format': logFormat,
+	'id-label': idLabel,
+	'all': all,
+	'remove-volumes': removeVolumes,
+}: DownArgs) {
+	const disposables: (() => Promise<unknown> | undefined)[] = [];
+	const dispose = async () => {
+		await Promise.all(disposables.map(d => d()));
+	};
+	let output: Log | undefined;
+	try {
+		const workspaceFolder = workspaceFolderArg ? path.resolve(process.cwd(), workspaceFolderArg) : process.cwd();
+		const cliHost = await getCLIHost(workspaceFolder, loadNativeModule, logFormat === 'text');
+		const sessionStart = new Date();
+		const pkg = getPackageConfig();
+		output = createLog({
+			logLevel: mapLogLevel(logLevel),
+			logFormat,
+			log: text => process.stderr.write(text),
+			terminalDimensions: undefined,
+		}, pkg, sessionStart, disposables);
+
+		const params: DockerCLIParameters = {
+			cliHost,
+			dockerCLI: dockerPath || 'docker',
+			dockerComposeCLI: getDockerComposeCLI(cliHost, output, { dockerPath, dockerComposePath }),
+			env: cliHost.env,
+			output,
+			platformInfo: {
+				os: mapNodeOSToGOOS(cliHost.platform),
+				arch: mapNodeArchitectureToGOARCH(cliHost.arch || process.arch),
+			}
+		};
+
+		const result = await downContainers(params, { all, workspaceFolder: workspaceFolderArg, configFile: config, idLabel, removeVolumes });
+		await new Promise<void>((resolve, reject) => {
+			process.stdout.write(JSON.stringify(result) + '\n', err => err ? reject(err) : resolve());
 		});
 	} catch (err) {
 		if (output) {
